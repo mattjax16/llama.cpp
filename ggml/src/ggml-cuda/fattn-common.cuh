@@ -33,6 +33,10 @@ struct fattn_bias {
 };
 
 // Bias for Q head `head` and KV column `col` of query row `row`.
+static __device__ __forceinline__ float fattn_bias_lookup(const fattn_bias & bias, const int row, const int head, const int bin) {
+    return __ldg(bias.table + row*bias.s_row + head*bias.s_head + bin);
+}
+
 static __device__ __forceinline__ float fattn_bias_get(const fattn_bias & bias, const int row, const int head, const int col) {
     const int32_t bin = __ldg(bias.idx + row*bias.s_idx + col);
     return __ldg(bias.table + row*bias.s_row + head*bias.s_head + bin);

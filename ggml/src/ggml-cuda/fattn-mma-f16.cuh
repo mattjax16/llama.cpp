@@ -660,6 +660,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
+    // indexed bias: load the bins of this KV block to shared memory with coalesced reads
+    int16_t * const tile_bins = (int16_t *) (tile_mask + ncols1*(nbatch_fa + 8));
+    if (bias.table) {
+        __syncthreads();
+        for (int t = threadIdx.y*warp_size + threadIdx.x; t < ncols1*nbatch_fa; t += nwarps*warp_size) {
+            const int j = t / nbatch_fa;
+            const int i = t % nbatch_fa;
+            const int row = fastmodulo(jt*ncols1 + j, ne01);
+            tile_bins[j*(nbatch_fa + 8) + i] = !oob_check || i < k_VKQ_sup ? bias.idx[row*bias.s_idx + k_VKQ_0 + i] : 0;
+        }
+        __syncthreads();
+    }
+
     if (use_logit_softcap) {
         constexpr int stride = cols_per_warp == 8 ? np*T_C_KQ::I : np*T_C_KQ::J;
         static_assert(nbatch_fa % stride == 0, "bad loop size");
@@ -692,7 +705,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     float mask_val = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if (bias.table && c % ncols2 < bias.n_head_lim && (!oob_check || i < k_VKQ_sup)) {
-                        mask_val += fattn_bias_get(bias, fastmodulo(jt*ncols1 + j, ne01), c % ncols2, k_VKQ_0 + i);
+                        mask_val += fattn_bias_lookup(bias, fastmodulo(jt*ncols1 + j, ne01), c % ncols2, tile_bins[j*(nbatch_fa + 8) + i]);
                     }
                     KQ_C[i00/(np*T_C_KQ::I)].x[l] += slope * mask_val;
                 }
@@ -763,7 +776,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     float mask_val = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if (bias.table && c % ncols2 < bias.n_head_lim && (!oob_check || i < k_VKQ_sup)) {
-                        mask_val += fattn_bias_get(bias, fastmodulo(jt*ncols1 + j, ne01), c % ncols2, k_VKQ_0 + i);
+                        mask_val += fattn_bias_lookup(bias, fastmodulo(jt*ncols1 + j, ne01), c % ncols2, tile_bins[j*(nbatch_fa + 8) + i]);
                     }
                     KQ_C[i00/(np*T_C_KQ::J)].x[l] += mask_val;
                 }
@@ -778,10 +791,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     if (bias.table && c % ncols2 < bias.n_head_lim) {
                         const int row = fastmodulo(jt*ncols1 + j, ne01);
                         if (!oob_check || 2*i + 0 < k_VKQ_sup) {
-                            tmp.x += fattn_bias_get(bias, row, c % ncols2, k_VKQ_0 + 2*i + 0);
+                            tmp.x += fattn_bias_lookup(bias, row, c % ncols2, tile_bins[j*(nbatch_fa + 8) + 2*i + 0]);
                         }
                         if (!oob_check || 2*i + 1 < k_VKQ_sup) {
-                            tmp.y += fattn_bias_get(bias, row, c % ncols2, k_VKQ_0 + 2*i + 1);
+                            tmp.y += fattn_bias_lookup(bias, row, c % ncols2, tile_bins[j*(nbatch_fa + 8) + 2*i + 1]);
                         }
                     }
                     KQ_C[i00/(np*T_C_KQ::J)].x[l0 + 0] += slope*tmp.x;
@@ -2146,9 +2159,20 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
 
-    const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
-        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
-                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
+    // indexed bias: int16 bins of one KV block, after the mask tile
+    const bool   has_bias          = ggml_flash_attn_ext_has_indexed_bias(KQV);
+    const size_t nbytes_shared_bin = ncols1 * (nbatch_fa + 8) * sizeof(int16_t);
+    GGML_ASSERT(!has_bias || KQV->src[6]->ne[0] <= INT16_MAX);
+
+    auto get_nbytes_shared_total = [&](const size_t nbytes_bin) {
+        return std::max(nbytes_shared_combine, Q_in_reg ?
+            std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask + nbytes_bin) :
+                     nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask + nbytes_bin);
+    };
+    const size_t nbytes_shared_total = get_nbytes_shared_total(has_bias ? nbytes_shared_bin : 0);
+    // the limit is raised once per device, so it includes the bins
+    const size_t nbytes_shared_limit = std::min(get_nbytes_shared_total(nbytes_shared_bin), ggml_cuda_info().devices[ctx.device].smpbo);
+    GGML_ASSERT(nbytes_shared_total <= nbytes_shared_limit);
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -2171,7 +2195,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                 if (!shared_memory_limit_raised[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_limit));
                     shared_memory_limit_raised[id] = true;
                 }
             } else {
@@ -2180,7 +2204,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                 if (!shared_memory_limit_raised[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_limit));
                     shared_memory_limit_raised[id] = true;
                 }
             }
@@ -2192,7 +2216,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
             static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
             if (!shared_memory_limit_raised[id]) {
-                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_limit));
                 shared_memory_limit_raised[id] = true;
             }
         }
@@ -2203,7 +2227,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
         if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_limit));
             shared_memory_limit_raised[id] = true;
         }
     }
