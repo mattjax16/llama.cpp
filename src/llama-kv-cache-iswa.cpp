@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 
 //
 // llama_kv_cache_iswa
@@ -66,7 +67,18 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  model.hparams.is_swa(il);
     };
 
-    const uint32_t size_base = kv_size;
+    // a DFlash draft can bound its full-attention layers to the last W positions (env LLAMA_DFLASH_GLOBAL_WINDOW=W):
+    // the draft context then holds about W cells for them instead of the whole target context
+    uint32_t n_swa_base = 0;
+    if (model.arch == LLM_ARCH_DFLASH) {
+        const char * env = getenv("LLAMA_DFLASH_GLOBAL_WINDOW");
+        const long   w   = env ? strtol(env, nullptr, 10) : 0;
+        if (w > (long) hparams.n_swa && (uint64_t) w*(unified ? n_seq_max : 1) + n_ubatch < kv_size) {
+            n_swa_base = (uint32_t) w;
+        }
+    }
+
+    const uint32_t size_base = n_swa_base ? GGML_PAD(n_swa_base*(unified ? n_seq_max : 1) + n_ubatch, 256) : kv_size;
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
@@ -80,7 +92,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells%s\n", __func__, size_base,
+            n_swa_base ? format(" (window %u)", n_swa_base).c_str() : "");
 
     llama_memory_t mem_other_base = nullptr;
     if (mem_other) {
@@ -95,7 +108,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            n_swa_base, n_swa_base ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
