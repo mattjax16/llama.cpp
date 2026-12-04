@@ -2818,7 +2818,12 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    GGML_UNUSED(op);
+    // the remote backend may not implement an indexed bias; if not, llama-graph falls back to a dense bias mask
+    // set GGML_RPC_INDEXED_BIAS=1 when the servers run a build with the CUDA indexed-bias kernels
+    static const bool remote_indexed_bias = getenv("GGML_RPC_INDEXED_BIAS") != nullptr;
+    if (ggml_flash_attn_ext_has_indexed_bias(op) && !remote_indexed_bias) {
+        return false;
+    }
     //TODO: call the remote backend and cache the results
     return true;
 }
