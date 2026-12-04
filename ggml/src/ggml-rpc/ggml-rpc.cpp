@@ -1181,17 +1181,24 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         uint64_t cache_hash = fnv_hash((const uint8_t *)&key, sizeof(key));
         cache_hash = fnv_hash((const uint8_t *)buft_ctx->endpoint.data(), buft_ctx->endpoint.size(), cache_hash);
 
-        // alloc sizes are immutable for a given tensor configuration
+        // the FLASH_ATTN_EXT size grows with the KV length (F16 copy of quantized K/V), and SWA and full
+        // attention layers have the same dst shape: keep the size for the longest KV seen, query again for a longer one
+        const int64_t n_kv = tensor->op == GGML_OP_FLASH_ATTN_EXT && tensor->src[1] ? tensor->src[1]->ne[1] : 0;
+
+        struct alloc_size_cache_entry {
+            size_t  size;
+            int64_t n_kv;
+        };
         static std::mutex cache_mutex;
-        static std::unordered_map<uint64_t, size_t> cache;
+        static std::unordered_map<uint64_t, alloc_size_cache_entry> cache;
 
         {
             std::lock_guard<std::mutex> lock(cache_mutex);
             auto it = cache.find(cache_hash);
-            if (it != cache.end()) {
+            if (it != cache.end() && n_kv <= it->second.n_kv) {
                 LOG_DBG3("[%s] cache hit: %s -> %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
-                         rpc_log_format_size(it->second).c_str());
-                return std::max<size_t>(it->second, min_size);
+                         rpc_log_format_size(it->second.size).c_str());
+                return std::max<size_t>(it->second.size, min_size);
             }
         }
 
@@ -1211,15 +1218,18 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         }
         const auto response = dispatcher->call<RPC_CMD_GET_ALLOC_SIZE>(request);
 
+        size_t alloc_size = response.alloc_size;
         {
             std::lock_guard<std::mutex> lock(cache_mutex);
-            cache[cache_hash] = response.alloc_size;
+            auto & entry = cache[cache_hash];
+            alloc_size = std::max(alloc_size, entry.size);
+            entry = { alloc_size, std::max(n_kv, entry.n_kv) };
         }
 
         LOG_DBG2("[%s] %s -> alloc_size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
                  rpc_log_format_size(response.alloc_size).c_str());
 
-        return std::max<size_t>(response.alloc_size, min_size);
+        return std::max<size_t>(alloc_size, min_size);
     }
 
     return ggml_nbytes(tensor);
