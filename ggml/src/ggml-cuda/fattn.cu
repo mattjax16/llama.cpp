@@ -152,7 +152,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
+    // the sparse gather does not apply an indexed bias
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+        !ggml_flash_attn_ext_has_indexed_bias(dst) &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -593,15 +595,11 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_no_bias(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
-
-    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
-        return BEST_FATTN_KERNEL_NONE;
-    }
 
     const ggml_tensor * KQV   = dst;
     const ggml_tensor * Q     = dst->src[0];
@@ -801,6 +799,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return BEST_FATTN_KERNEL_TILE;
+}
+
+// Indexed bias (Inkling 2 relative-position bias): the kernels add table[idx[row, col], head, row] to the mask.
+// Implemented in: tile, vec, mma (not its sparse gather). Not with kv_rows lists; a mask is required.
+// GGML_CUDA_FATTN_NO_INDEXED_BIAS=1 reports it unsupported, so llama-graph falls back to the dense bias mask (A/B testing).
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_no_bias(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE || !ggml_flash_attn_ext_has_indexed_bias(dst)) {
+        return kernel;
+    }
+
+    static const bool disabled = getenv("GGML_CUDA_FATTN_NO_INDEXED_BIAS") != nullptr;
+    if (disabled || dst->src[3] == nullptr || dst->src[5] != nullptr) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    return kernel;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {

@@ -10163,11 +10163,12 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const bool kv_rows;     // all streams read one K/V cache of 2*kv rows through kv_rows
     const bool sinks;
     const ggml_type type_KV;
+    const bool rel_pos; // bins like llama_kv_cache::set_input_relative_pos: distance, clipped to n_bins-1 (else random)
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR10(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV);
+        return VARS_TO_STR11(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, rel_pos);
     }
 
     double max_nmse_err() override {
@@ -10175,8 +10176,10 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     }
 
     test_flash_attn_ext_indexed_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
-                                     int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16)
-        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV) {}
+                                     int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
+                                     bool rel_pos = false)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
+          rel_pos(rel_pos) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -10254,8 +10257,13 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
             } else if (strcmp(t->name, "indices") == 0) {
                 std::vector<int32_t> idx(ggml_nelements(t));
                 std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
-                for (auto & i : idx) {
-                    i = dis(gen);
+                for (int64_t r = 0; r < nb*n_stream; ++r) {
+                    // the queries are the last nb positions of the KV cache
+                    const int64_t pos_q = kv - nb + r % nb;
+                    for (int64_t i = 0; i < kv; ++i) {
+                        const int64_t d = pos_q - i;
+                        idx[r*kv + i] = !rel_pos ? dis(gen) : d >= 0 && d < n_bins - 1 ? int32_t(d) : int32_t(n_bins - 1);
+                    }
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "table") == 0) {
@@ -14471,6 +14479,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Inkling-2-Mini shapes: 24 Q heads over 8 K/V heads, head size 128, 1025 bins, sinks; SWA (1280) and global K/V
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t kv : {1280, 4096}) {
+            for (int64_t nb : {1, 2, 8, 32, 128, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, type));
+            }
+        }
+        for (int64_t nb : {1, 32, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 32768, nb, 1, 1025, false, true, type));
+        }
+    }
+    for (int64_t nb : {1, 32, 512}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 4096, nb, 1, 1025, false, true, GGML_TYPE_Q4_0, true));
+    }
+    // large: mask/index tensors above 2^24 elements
+    for (int64_t kv : {49152, 98304}) {
+        for (int64_t nb : {256, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_Q4_0, true));
+        }
+    }
+
+    // GQA 4 and 8: kernels that group several Q heads per block must take the bias head from the column
+    for (int64_t gqa : {4, 8}) {
+        for (int64_t nb : {1, 2, 8, 16, 64}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, gqa, 4096, nb, 1, 1025, false, true, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, gqa, 4096, nb, 2, 1025, false, true, GGML_TYPE_Q4_0));
+        }
+    }
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -15378,6 +15415,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 65536, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // Inkling-2-Mini attention: plain flash attention (the floor), a per-head mask, and the indexed relative-position bias
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+        for (int64_t kv : {4096, 32768, 131072}) {
+            for (int64_t nb : {1, 32, 128, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, type, type));
+                // what the dense fallback runs today: one F16 mask per Q head (excludes building that mask)
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 0, 0, 24));
+                test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, type));
+                test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, type, true));
+            }
+        }
+    }
 
     for (int kv : { 4096, 8192, 16384,32768, 65536, }) {
         for (int hs : { 64, 128, 256, 512, 576, }) {

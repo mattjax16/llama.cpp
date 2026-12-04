@@ -40,7 +40,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s11,  const int32_t s12,  const int64_t s13,
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t s31,  const int64_t s32,  const int64_t s33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias bias) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -63,7 +64,7 @@ static __global__ void flash_attn_ext_vec(
                   s11,  s12,  s13,
                   s21,  s22,  s23,
                   ne31, ne32, ne33,
-                  s31,  s32,  s33);
+                  s31,  s32,  s33, bias);
         NO_DEVICE_CODE;
         return;
     }
@@ -301,7 +302,12 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    float mask_val = __half2float(maskh[j*ne11 + i_KQ]);
+                    if (bias.table) {
+                        // indexed bias: query row in the flattened [n_tokens*n_stream] layout, absolute KV column
+                        mask_val += fattn_bias_get(bias, sequence*int(ne01.z) + ic0 + j, head, k_VKQ_0 + i_KQ);
+                    }
+                    sum += slope*mask_val;
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -545,7 +551,7 @@ static __global__ void flash_attn_ext_vec(
               s11,  s12,  s13,
               s21,  s22,  s23,
               ne31, ne32, ne33,
-              s31,  s32,  s33);
+              s31,  s32,  s33, bias);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

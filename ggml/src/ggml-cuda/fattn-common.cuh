@@ -20,6 +20,24 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// Indexed additive bias (ggml_flash_attn_ext_add_indexed_bias, Inkling 2 relative-position bias):
+// for query row r = sequence*ne01 + j, Q head h and KV column i the kernels add table[idx[r, i], h, r] to the mask.
+// table == nullptr when the op has no indexed bias.
+struct fattn_bias {
+    const float   * table;  // F32 [n_bins, n_head, n_rows], contiguous
+    const int32_t * idx;    // I32 [n_kv, n_rows], contiguous
+    int32_t         s_head; // table stride between heads, in floats
+    int64_t         s_row;  // table stride between query rows, in floats
+    int64_t         s_idx;  // idx stride between query rows, in ints
+    int32_t         n_head_lim; // MMA kernel only: Q heads of the tile that exist (GQA padding columns get no bias)
+};
+
+// Bias for Q head `head` and KV column `col` of query row `row`.
+static __device__ __forceinline__ float fattn_bias_get(const fattn_bias & bias, const int row, const int head, const int col) {
+    const int32_t bin = __ldg(bias.idx + row*bias.s_idx + col);
+    return __ldg(bias.table + row*bias.s_row + head*bias.s_head + bin);
+}
+
 using fattn_kernel_t = void (*)(
         const float2 * __restrict__ Q,
         const char   * __restrict__ K,
@@ -42,7 +60,8 @@ using fattn_kernel_t = void (*)(
                             const int32_t s11,  const int32_t s12,  const int64_t s13,
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t s31,  const int64_t s32,  const int64_t s33);
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias bias);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1570,6 +1589,21 @@ void launch_fattn(
     // TODO other tensor dimensions after removal of WMMA kernel:
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
+    fattn_bias bias = {};
+    if (ggml_flash_attn_ext_has_indexed_bias(KQV)) {
+        const ggml_tensor * bias_table   = KQV->src[6];
+        const ggml_tensor * bias_indices = KQV->src[7];
+        GGML_ASSERT(bias_table && bias_indices && !kv_rows && !use_sparse);
+        GGML_ASSERT(bias_table->type == GGML_TYPE_F32 && bias_indices->type == GGML_TYPE_I32);
+        GGML_ASSERT(bias_table->ne[1] == Q->ne[2] && bias_table->ne[2] == Q->ne[1]*Q->ne[3]);
+        GGML_ASSERT(bias_indices->ne[0] >= n_kv_cols && bias_indices->ne[1] == Q->ne[1]*Q->ne[3]);
+        bias.table  = (const float   *) bias_table->data;
+        bias.idx    = (const int32_t *) bias_indices->data;
+        bias.s_head = int32_t(bias_table->nb[1] / sizeof(float));
+        bias.s_row  = int64_t(bias_table->nb[2] / sizeof(float));
+        bias.s_idx  = int64_t(bias_indices->nb[1] / sizeof(int32_t));
+    }
+
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
@@ -1591,7 +1625,8 @@ void launch_fattn(
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0
+        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        bias
     );
     CUDA_CHECK(cudaGetLastError());
 
